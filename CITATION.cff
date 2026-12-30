@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software or data, please cite it as below."
 type: software
 title: "Data and code for the distance scale and missing mass of galaxy clusters in MOND"
-version: "1.0"
+version: "1.1"
 license: MIT
 repository-code: "https://github.com/FrancisRVillatoro/mond-clusters-distance-scale"
 authors:
@@ -21,5 +21,6 @@ abstract: >-
   missing masses published for the 106 galaxy clusters of the extended HIFLUGCS
   sample in Combes, PNAS 123, e2630246123 (2026), and repeat the calculation
   with another Hubble constant, with the projection factors of the double beta
-  models, with the stellar fraction of the total mass and without the imposed
-  temperature gradient.
+  models and with the stellar fraction of the total mass. The Newtonian masses
+  of the cool-core clusters are compared with the hydrostatic equation for the
+  temperature described in the article.

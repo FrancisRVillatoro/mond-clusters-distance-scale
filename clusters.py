@@ -34,13 +34,14 @@ MU_E = MU * 2.3 / 1.2                # gas mass per electron in units of m_p
 DENSITY = M_PROTON_G * KPC_CM**3 / MSUN_G        # m_p cm^-3 in Msun / kpc^3
 
 R_MIN = 20.0                         # innermost radius plotted in the article
-R_RAMP = 24.0                        # end of the temperature gradient used there
+R_FACTOR = 24.0                      # radius inside which the Newtonian mass plotted there
+                                     # for cool-core clusters has a factor r / R_FACTOR
 
 
-# ---------------------------------------------------------------- catalogue
+# ---------------------------------------------------------------- catalog
 
-def read_catalogue():
-    """Catalogue of Chen et al. (2007), computed for H0 = 50, Omega_m = 1."""
+def read_catalog():
+    """Catalog of Chen et al. (2007), computed for H0 = 50, Omega_m = 1."""
     clusters = {}
     with open(DATA / "hiflugcs.csv", newline="") as f:
         for row in csv.DictReader(f):
@@ -58,14 +59,14 @@ def read_catalogue():
 
 
 # Inputs of four clusters for which the published points require values that
-# differ from the catalogue.
+# differ from the catalog.
 ARTICLE_INPUTS = {"2A0335": dict(beta=0.615), "A1736": dict(beta=0.642),
                   "A0119": dict(n0=0.0010), "M49": dict(beta=0.542, r_c=15.5)}
 
 
 # ---------------------------------------------------------------- distances
 
-def distance_catalogue(z, H0=50.0):
+def distance_catalog(z, H0=50.0):
     """Angular-diameter distance (Mpc) for Omega_m = 1, Omega_Lambda = 0."""
     return 2 * C_LIGHT / H0 * (1 - 1 / sqrt(1 + z)) / (1 + z)
 
@@ -150,6 +151,18 @@ def isothermal_mass(r, comps, T):
     return CS2 * T * r / G * density_slope(r, comps)
 
 
+def mass_with_temperature_rise(r, comps, end, center=0.8):
+    """Newtonian over isothermal mass from Eq. 7 of the article.
+
+    The temperature is the one described there, which rises linearly from
+    center * T_h at r = 0 to T_h at r = end. If t = T / T_h, Eq. 7 gives
+        M / M_isothermal = t - (dt / d ln r) / (-d ln n / d ln r).
+    Where -d ln n / d ln r < 1, this is lower than center for any value of end.
+    """
+    t = center + (1 - center) * r / end
+    return np.where(r < end, t - (1 - center) * r / end / density_slope(r, comps), 1)
+
+
 def stellar_fraction(M500):
     """Equation 10 of the article (stellar mass / M500 at R500)."""
     return 0.05 * (M500 / 5e13)**-0.37
@@ -164,33 +177,41 @@ def central_galaxy_mass(M500):
 class Analysis:
     """Choices of one version of the calculation.
 
-    The defaults reproduce the published figures of the article.
+    The defaults reproduce the figures of the article.
     """
-    H0: float = 50.0             # 50: catalogue values; other: flat universe, Omega_m = 0.3
-    projection: bool = False     # factor r_ci in the amplitudes of the double models
+    H0: float = 50.0             # 50: catalog values; other: flat universe, Omega_m = 0.3
+    projection: bool = False     # projection factors in the amplitudes of the double models
     stars_of_total: bool = False # stellar fraction times M500 (True) or gas mass (False)
-    ramp: bool = True            # Newtonian mass times r / 24 kpc inside 24 kpc if Mdot > 0
-    article_inputs: bool = True  # inputs of ARTICLE_INPUTS instead of the catalogue ones
+    inner_factor: bool = True    # Newtonian mass times r / 24 kpc inside 24 kpc if Mdot > 0
+    article_inputs: bool = True  # inputs of ARTICLE_INPUTS instead of the catalog ones
     a0: float = 3500.0           # (km/s)^2 / kpc; 1.2e-10 m/s^2 is 3703
     mass_factor: float = 0.975   # normalization of the hydrostatic mass
     gas_weight: float = 1.10     # gas mass per electron in units of m_p
     interpolation: str = "rar"   # "rar" or "standard"
+    fixed_angle: bool = False    # new H0: end at the angular size of the catalog R500
+    central_galaxy: bool = True  # include Eq. 11 in the visible mass
 
 
 PUBLISHED = Analysis()
 
 
 def corrected(H0):
-    return Analysis(H0=H0, projection=True, stars_of_total=True, ramp=False,
+    return Analysis(H0=H0, projection=True, stars_of_total=True, inner_factor=False,
                     article_inputs=False, a0=A0, mass_factor=1.0, gas_weight=MU_E)
 
 
-def rescale(c, comps, H0):
-    """Gas model and R500 for a new H0 at fixed angles and temperature."""
+def rescale(c, comps, H0, fixed_angle=False):
+    """Gas model for a new H0 at fixed angles and temperature, and the new R500.
+
+    R500 is the radius where the mean density is 500 times the critical density of
+    the new cosmology. With fixed_angle, it is the converted radius of the catalog.
+    """
     if H0 == 50.0:
         return comps, c["R500"]
-    s = distance_flat(c["z"], H0) / distance_catalogue(c["z"])
+    s = distance_flat(c["z"], H0) / distance_catalog(c["z"])
     comps = [(n / sqrt(s), b, rc * s) for n, b, rc in comps]
+    if fixed_angle:
+        return comps, c["R500"] * s
     rho500 = 500 * 3 * hubble2_flat(c["z"], H0) * 1e-6 / (8 * pi * G)
     excess = lambda t: np.log(isothermal_mass(np.exp(t), comps, c["T_h"])
                               / (4 * pi / 3 * rho500 * np.exp(3 * t)))
@@ -202,27 +223,29 @@ def evaluate(name, c, analysis, n=80):
     a = analysis
     if a.article_inputs:
         c = {**c, **ARTICLE_INPUTS.get(name, {})}
-    comps, R500 = rescale(c, gas_components(c, a.projection), a.H0)
+    comps, R500 = rescale(c, gas_components(c, a.projection), a.H0, a.fixed_angle)
     r = np.logspace(np.log10(R_MIN), np.log10(R500), n + 1)[1:]
 
     newton = a.mass_factor * isothermal_mass(r, comps, c["T_h"])
     M500 = c["M500"] if a.H0 == 50.0 else newton[-1]
     shape = newton / newton[-1]
-    if a.ramp and c["mdot"] > 0:
-        newton = newton * np.minimum(r / R_RAMP, 1)
+    if a.inner_factor and c["mdot"] > 0:
+        newton = newton * np.minimum(r / R_FACTOR, 1)
     inverse = gbar_rar if a.interpolation == "rar" else gbar_standard
     mond = r**2 * a.a0 / G * inverse(G * newton / r**2 / a.a0)
 
     gas = gas_mass(r, comps, a.gas_weight)
     stars = stellar_fraction(M500) * (M500 * shape if a.stars_of_total else gas)
     r_h = 0.05 * R500 / (1 + sqrt(2))          # half-mass radius of 0.05 R500
-    visible = gas + stars + central_galaxy_mass(M500) * (r / (r + r_h))**2
+    visible = gas + stars
+    if a.central_galaxy:
+        visible = visible + central_galaxy_mass(M500) * (r / (r + r_h))**2
     return dict(r=r, R500=R500, T_h=c["T_h"], newton=newton, mond=mond, gas=gas,
                 visible=visible, missing=mond - visible)
 
 
-def evaluate_all(catalogue, analysis):
-    return {name: evaluate(name, c, analysis) for name, c in catalogue.items()}
+def evaluate_all(catalog, analysis):
+    return {name: evaluate(name, c, analysis) for name, c in catalog.items()}
 
 
 # ------------------------------------------------------------- published data
@@ -235,10 +258,17 @@ def read_published_points():
 
 
 def read_published_curves():
-    """Curves of Fig. 2 of the article, {(cluster, curve): (radius, value)}."""
-    curves = {}
-    with open(DATA / "published_fig2.csv", newline="") as f:
+    """Profiles of Fig. 2 and Figs. S1 to S17 of the article.
+
+    For each cluster, a dictionary with the radius (kpc), the Newtonian, visible
+    and missing masses (Msun) and the density of the missing mass (Msun/kpc^3).
+    Values outside the frame of the panel are nan.
+    """
+    rows = {}
+    with open(DATA / "published_curves.csv", newline="") as f:
         for row in csv.DictReader(f):
-            curves.setdefault((row["cluster"], row["curve"]), []).append(
-                (float(row["radius_kpc"]), float(row["value"])))
-    return {k: tuple(np.array(v).T) for k, v in curves.items()}
+            name = row.pop("cluster")
+            del row["figure"]
+            rows.setdefault(name, []).append({k: float(v or "nan") for k, v in row.items()})
+    return {name: {k: np.array([r[k] for r in profile]) for k in profile[0]}
+            for name, profile in rows.items()}

@@ -1,33 +1,39 @@
-"""Read the values plotted in Figs. 2 and 3 of the article from its PDF.
+"""Read the values plotted in the article and its supporting information.
 
-The figures of the journal PDF are vector graphics, so the coordinates of the
+The figures of both PDF files are vector graphics, so the coordinates of the
 curves and symbols are read directly from the drawing commands and converted
-with the tick marks of each panel. The PDF is not distributed here. It can be
-downloaded from https://doi.org/10.1073/pnas.2630246123
+with the tick marks of each panel. The files are not distributed here. They can
+be downloaded from https://doi.org/10.1073/pnas.2630246123
 
-Usage:  python read_published_figures.py pnas.2630246123.pdf
+Usage:  python read_published_figures.py pnas.2630246123.pdf pnas.2630246123.sapp.pdf
 
-Output: data/published_fig2.csv and data/published_fig3.csv
+Output: data/published_curves.csv   Fig. 2 and Figs. S1 to S17 (106 clusters)
+        data/published_fig3.csv     Fig. 3
 """
 
 import csv
+import re
 import sys
 
 import numpy as np
 import pdfplumber
 
-from clusters import DATA, read_catalogue
+from clusters import DATA, R_MIN, read_catalog
 
 BLACK, RED, GREEN, BLUE = (0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)
 
-# Fig. 2 (page 5): panel frames in points and first labelled tick of each axis
-FIG2_X = [(114.953, 260.933), (342.624, 488.604)]
-FIG2_Y = [(81.914, 204.538), (286.287, 408.852), (490.601, 613.225)]
+# Mass profiles, Fig. 2 (page 5 of the article) and Figs. S1 to S17 (pages 3 to
+# 19 of the supporting information). The profiles are drawn at 80 logarithmic
+# steps from 20 kpc to the end of the axis. The first labelled ticks are
+# log r = 1.5 and log M = 11, in steps of 0.5 and 1 except in one panel.
 FIG2_CLUSTERS = ["2A0335", "A0085", "A0119", "A0133", "A0262", "A0399"]
-FIG2_TICKS = dict(x0=1.5, dx=0.5, y0=11, dy=1)
+STEPS = 80
+PROFILE_TICKS = dict(x0=1.5, dx=0.5, y0=11, dy=1)
+OTHER_TICKS = {"OPHIUCHU": dict(x0=1.5, dx=0.5, y0=12, dy=2)}
+CURVES = {"newtonian": BLACK, "visible": RED, "missing": GREEN, "missing_density": BLUE}
 DENSITY_OFFSET = 6                   # right-hand axis = left-hand axis - 6
 
-# Fig. 3 (page 6): the three panels used here
+# Fig. 3 (page 6 of the article): the three panels used here
 FIG3_X = [(53.71, 146.61), (187.37, 280.26)]
 FIG3_Y = [(35.57, 114.76), (155.55, 234.70)]
 FIG3_PANELS = {(0, 0): dict(x0=13, dx=1, y0=13, dy=1),       # M500, MMOND
@@ -45,13 +51,22 @@ def inside(points, frame, margin):
                for x, y in points)
 
 
-def segments(page, frame, margin):
+def segments(page):
+    return [(*line["pts"][0], *line["pts"][-1], color(line["stroking_color"]))
+            for line in page.lines]
+
+
+def frames(segs):
+    """Frames of the panels of a page, by rows."""
+    sides = {}
+    for x0, y0, x1, y1, c in segs:
+        if c == BLACK and abs(y0 - y1) < 0.01 and abs(x0 - x1) > 100:
+            sides.setdefault((round(min(x0, x1), 2), round(max(x0, x1), 2)), set()).add(y0)
     out = []
-    for line in page.lines:
-        p, q = line["pts"][0], line["pts"][-1]
-        if inside((p, q), frame, margin):
-            out.append((*p, *q, color(line["stroking_color"])))
-    return out
+    for (x0, x1), ys in sides.items():
+        ys = sorted(ys)
+        out += [(x0, x1, top, bottom) for top, bottom in zip(ys[::2], ys[1::2])]
+    return sorted(out, key=lambda f: (round(f[2]), f[0]))
 
 
 def axes(segs, frame, ticks, tol):
@@ -73,65 +88,76 @@ def axes(segs, frame, ticks, tol):
     return lambda x: np.polyval(fx, x), lambda y: np.polyval(fy, y)
 
 
-def follow(segs):
-    """Vertices of the curve that starts at the left end of a set of segments.
+def profile(segs, log_end):
+    """Values of a curve at the radii of the profile, by step number.
 
-    Axes, dashed lines and labels are not connected to it, so the longest chain
-    of connected segments is the curve.
+    A curve joins the values at consecutive radii. Dashed lines, tick marks and
+    labels do not, except for a few isolated strokes that are left out because
+    they are not connected to others.
     """
-    start = min(s[0] for s in segs)
-    best = []
-    for s in (s for s in segs if s[0] - start < 0.003):
-        chain, rest = [s], [t for t in segs if t is not s]
-        while True:
-            x, y = chain[-1][2:4]
-            nxt = [t for t in rest if abs(t[0] - x) < 0.0015 and abs(t[1] - y) < 0.004]
-            if not nxt:
-                break
-            chain.append(nxt[0])
-            rest.remove(nxt[0])
-        if len(chain) > len(best):
-            best = chain
-    return [best[0][:2]] + [s[2:4] for s in best]
+    step = (log_end - np.log10(R_MIN)) / STEPS
+    links = {}
+    for x0, y0, x1, y1 in segs:
+        i, j = (x0 - np.log10(R_MIN)) / step, (x1 - np.log10(R_MIN)) / step
+        if round(j) - round(i) == 1 and max(abs(i - round(i)), abs(j - round(j))) < 0.15:
+            links.setdefault(round(i), []).append((y0, y1))
+    chains = []
+    for i in sorted(links):
+        for y0, y1 in links[i]:
+            for chain in chains:
+                last = max(chain)
+                if last == i and abs(chain[last] - y0) < 0.01:
+                    chain[i + 1] = y1
+                    break
+            else:
+                chains.append({i: y0, i + 1: y1})
+    return [c for c in chains if len(c) > 3]
 
 
-def read_fig2(page):
-    rows = []
-    for k, cluster in enumerate(FIG2_CLUSTERS):
-        frame = (*FIG2_X[k % 2], *FIG2_Y[k // 2])
-        segs = segments(page, frame, 0.02)
-        fx, fy = axes(segs, frame, FIG2_TICKS, 0.02)
-        for name, col in (("newtonian", BLACK), ("visible", RED), ("missing", GREEN),
-                          ("missing_density", BLUE)):
-            s = [(fx(t[0]), fy(t[1]), fx(t[2]), fy(t[3])) for t in segs if t[4] == col]
-            if col == BLACK:           # leave out the frame and the tick marks
-                s = [t for t in s if t[0] > 1.31 and 0.012 < t[2] - t[0] < 0.035]
+def read_profiles(page, clusters, figure):
+    segs, rows = segments(page), []
+    panels = frames(segs)
+    assert len(panels) == len(clusters)
+    for cluster, frame in zip(clusters, panels):
+        panel = [s for s in segs if inside((s[:2], s[2:4]), frame, 0.02)]
+        fx, fy = axes(panel, frame, OTHER_TICKS.get(cluster, PROFILE_TICKS), 0.02)
+        end = fx(frame[1])
+        values = {}
+        for name, col in CURVES.items():
+            s = [(fx(t[0]), fy(t[1]), fx(t[2]), fy(t[3])) for t in panel if t[4] == col]
+            chains = profile(s, end)
+            if col == BLACK:           # the other black lines are dashed
+                chains = [max(chains, key=len)]
             shift = DENSITY_OFFSET if col == BLUE else 0
-            rows += [(cluster, name, 10**x, 10**(y - shift)) for x, y in follow(s)]
+            values[name] = {i: 10**(y - shift) for c in chains for i, y in c.items()}
+        for i in range(1, STEPS + 1):
+            r = R_MIN * (10**end / R_MIN)**(i / STEPS)
+            rows.append([cluster, figure, f"{r:.3f}"]
+                        + [f"{values[n][i]:.4e}" if i in values[n] else "" for n in CURVES])
     return rows
 
 
 def read_fig3(page):
-    catalogue = read_catalogue()
+    catalog = read_catalog()
     kind = {n: BLUE if c["mdot"] == 0 else (GREEN if c["mdot"] < 60 else RED)
-            for n, c in catalogue.items()}
+            for n, c in catalog.items()}
     symbols = []
     for curve in page.curves:
         if curve["fill"]:
             p = [curve["pts"][0]]
             p += [q for q in curve["pts"] if np.hypot(q[0] - p[0][0], q[1] - p[0][1]) > 1e-3]
             symbols.append((*np.mean(p, axis=0), color(curve["non_stroking_color"])))
-    panel = {}
+    segs, panel = segments(page), {}
     for (row, col), ticks in FIG3_PANELS.items():
         frame = (*FIG3_X[col], *FIG3_Y[row])
-        fx, fy = axes(segments(page, frame, 0.05), frame, ticks, 0.05)
+        fx, fy = axes([s for s in segs if inside((s[:2], s[2:4]), frame, 0.05)], frame, ticks, 0.05)
         panel[row, col] = [(fx(x), fy(y), c) for x, y, c in symbols
                            if inside([(x, y)], frame, 3)]
-    # The symbols are drawn in the order of the catalogue. Two clusters have no
+    # The symbols are drawn in the order of the catalog. Two clusters have no
     # symbol in the first panel.
     points, mond = {}, iter(panel[0, 0])
     current = next(mond)
-    for (name, c), dark, vis in zip(catalogue.items(), panel[0, 1], panel[1, 1], strict=True):
+    for (name, c), dark, vis in zip(catalog.items(), panel[0, 1], panel[1, 1], strict=True):
         assert dark[2] == vis[2] == kind[name]
         points[name] = dict(M500=dark[0], M_mond=None, M_vis=vis[0], M_dark=dark[1])
         if current and current[2] == kind[name] and abs(current[0] - dark[0]) < 0.004:
@@ -141,13 +167,19 @@ def read_fig3(page):
     return points
 
 
-def main(pdf):
-    with pdfplumber.open(pdf) as doc:
-        curves, points = read_fig2(doc.pages[4]), read_fig3(doc.pages[5])
-    with open(DATA / "published_fig2.csv", "w", newline="") as f:
+def main(article, supplement):
+    with pdfplumber.open(article) as doc:
+        rows = read_profiles(doc.pages[4], FIG2_CLUSTERS, "2")
+        points = read_fig3(doc.pages[5])
+    with pdfplumber.open(supplement) as doc:
+        for page in doc.pages[2:]:
+            caption = re.search(r"Fig\. (S\d+)\. (.*)", page.extract_text(x_tolerance=1.5))
+            clusters = [n.strip().replace("NGc", "NGC") for n in caption[2].split(",")]
+            rows += read_profiles(page, clusters, caption[1])
+    with open(DATA / "published_curves.csv", "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(["cluster", "curve", "radius_kpc", "value"])
-        w.writerows((c, n, f"{r:.3f}", f"{v:.4e}") for c, n, r, v in curves)
+        w.writerow(["cluster", "figure", "radius_kpc", *CURVES])
+        w.writerows(rows)
     with open(DATA / "published_fig3.csv", "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["cluster", "log_M500", "log_M_mond", "log_M_vis", "log_M_dark"])
@@ -156,6 +188,6 @@ def main(pdf):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 3:
         sys.exit(__doc__)
-    main(sys.argv[1])
+    main(*sys.argv[1:])
