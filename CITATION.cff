@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software or data, please cite it as below."
+type: software
+title: "Data and code for the distance scale and missing mass of galaxy clusters in MOND"
+version: "1.0"
+license: MIT
+repository-code: "https://github.com/FrancisRVillatoro/mond-clusters-distance-scale"
+authors:
+  - family-names: Villatoro
+    given-names: "Francisco R."
+    orcid: "https://orcid.org/0000-0003-4314-6213"
+    affiliation: "Escuela de Ingenierías Industriales, Universidad de Málaga"
+keywords:
+  - galaxy clusters
+  - modified Newtonian dynamics
+  - Hubble constant
+  - hydrostatic equilibrium
+  - HIFLUGCS
+abstract: >-
+  Data and Python programs that reproduce the Newtonian, MOND, visible and
+  missing masses published for the 106 galaxy clusters of the extended HIFLUGCS
+  sample in Combes, PNAS 123, e2630246123 (2026), and repeat the calculation
+  with another Hubble constant, with the projection factors of the double beta
+  models, with the stellar fraction of the total mass and without the imposed
+  temperature gradient.
